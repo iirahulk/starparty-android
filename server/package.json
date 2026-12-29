@@ -1,6 +1,6 @@
 {
   "name": "starparty-livekit-token-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,6 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "firebase-admin": "^13.0.1",
     "livekit-server-sdk": "^2.9.0"
   }
 }

@@ -1,22 +1,19 @@
-# StarParty LiveKit Token Server (100% Free Hosting Ready)
+# StarParty LiveKit Token Server (Zero-Key · 100% Free Hosting)
 
-Lightweight Node.js 22 service that verifies a viewer's **Firebase Auth ID token** and checks room membership in **`starparty-db`** before minting a 1-hour **LiveKit** voice room JWT.
+Lightweight Node.js 22 service that verifies a viewer's **Firebase Auth ID token** cryptographically using Google's public X.509 certificates and checks room access in **`starparty-db`** via Firestore REST using the caller's own token (**Security Rules enforced automatically!**) before minting a 1-hour **LiveKit** voice room JWT.
 
-This keeps `LIVEKIT_API_SECRET` strictly server-side — it is **never** bundled into the Android APK.
+- **Zero Firebase service-account private keys needed!**
+- **Zero `LIVEKIT_API_SECRET` ever shipped inside the Android APK!**
 
-## Free Hosting (No GCP Upgrade Required)
-Deploy `server/` on any free Node.js host with secret environment variables (such as **Render Free**, **Koyeb**, or **Railway**):
+## Free Render Deploy (Only 3 Env Vars!)
 - **Root Directory:** `server`
 - **Build Command:** `npm install`
 - **Start Command:** `npm start`
-- **Health Check:** `/` or `/health`
-
-### Required Secret Environment Variables
-- `LIVEKIT_URL` (`wss://your-project.livekit.cloud`)
-- `LIVEKIT_API_KEY`
-- `LIVEKIT_API_SECRET`
-- `FIREBASE_SERVICE_ACCOUNT_JSON` *(only needed outside GCP — JSON key from Firebase Console → Project Settings → Service accounts)*
-- `FIRESTORE_DATABASE_ID` = `starparty-db` *(optional default)*
+- **Health Check:** `/health`
+- **Environment Variables:**
+  1. `LIVEKIT_URL` (`wss://your-project.livekit.cloud`)
+  2. `LIVEKIT_API_KEY`
+  3. `LIVEKIT_API_SECRET`
 
 ## Endpoints
 - `GET /` or `GET /health` — Readiness check (no secrets returned).
