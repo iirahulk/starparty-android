@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AlternateEmail
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LockClock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -44,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.starparty.app.core.common.HandleRules
@@ -59,6 +62,7 @@ import com.starparty.app.core.ui.LocalStarPartyColors
 import com.starparty.app.core.ui.MicGreen
 import com.starparty.app.core.ui.SkySoft
 import com.starparty.app.core.ui.UserIdentityLabel
+import com.starparty.app.data.remote.LiveKitVoiceConfig
 import com.starparty.app.domain.model.AppThemeMode
 import com.starparty.app.ui.MainViewModel
 
@@ -71,11 +75,15 @@ fun ProfileScreen(
     val user by viewModel.currentUser.collectAsState()
     val themeMode by viewModel.themeMode.collectAsState()
     val ext = LocalStarPartyColors.current
+    val context = LocalContext.current
 
     var nicknameInput by remember(user?.nickname) { mutableStateOf(user?.nickname.orEmpty()) }
     var handleInput by remember(user?.handle) { mutableStateOf(user?.handle.orEmpty()) }
     var nicknameError by remember { mutableStateOf<String?>(null) }
     var handleError by remember { mutableStateOf<String?>(null) }
+    var tokenEndpointInput by remember { mutableStateOf(LiveKitVoiceConfig.getTokenEndpoint(context)) }
+    var directWssInput by remember { mutableStateOf(LiveKitVoiceConfig.getDirectWssUrl(context)) }
+    var directTokenInput by remember { mutableStateOf(LiveKitVoiceConfig.getDirectRoomToken(context)) }
 
     val now = System.currentTimeMillis()
     val remainingDays = HandleRules.remainingCooldownDays(user?.handleLastChangedAtMs, now)
@@ -284,6 +292,86 @@ fun ProfileScreen(
                         },
                         enabled = canEditHandle && handleChanged && HandleRules.isValidFormat(handleInput),
                         cyanAccent = canEditHandle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                // LiveKit Voice Setup (100% Free — zero API secret stored on phone)
+                GlossyCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.Mic,
+                            contentDescription = null,
+                            tint = MicGreen,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "LiveKit Voice Setup (Free)",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Option 1: Paste your free Render/Koyeb token server URL (auto-joins every room). Option 2: Paste your LiveKit Cloud wss:// URL + temporary room token for instant testing. Never paste your API secret.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = tokenEndpointInput,
+                        onValueChange = { tokenEndpointInput = it.trim() },
+                        label = { Text("Token Server URL (Optional)") },
+                        placeholder = { Text("https://starparty-voice.onrender.com") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = ext.glassBorder,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = directWssInput,
+                        onValueChange = { directWssInput = it.trim() },
+                        label = { Text("Direct LiveKit WSS URL (Optional)") },
+                        placeholder = { Text("wss://your-project.livekit.cloud") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = ext.glassBorder,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = directTokenInput,
+                        onValueChange = { directTokenInput = it.trim() },
+                        label = { Text("Temporary Room Token (Optional)") },
+                        placeholder = { Text("Paste room JWT from cloud.livekit.io") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ElectricCyan,
+                            unfocusedBorderColor = ext.glassBorder,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    GlossyButton(
+                        text = "Save Voice Settings",
+                        onClick = {
+                            LiveKitVoiceConfig.save(
+                                context = context,
+                                tokenEndpoint = tokenEndpointInput,
+                                directWssUrl = directWssInput,
+                                directRoomToken = directTokenInput,
+                            )
+                            Toast.makeText(context, "LiveKit voice settings saved!", Toast.LENGTH_SHORT).show()
+                        },
+                        cyanAccent = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

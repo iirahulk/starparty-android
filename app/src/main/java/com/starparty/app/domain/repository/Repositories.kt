@@ -6,19 +6,34 @@ import com.starparty.app.domain.model.RoomMessage
 import com.starparty.app.domain.model.VoiceParticipant
 import com.starparty.app.domain.model.WatchRoom
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
- * Auth abstraction ready for Firebase Auth + Google Sign-In OAuth.
+ * Auth abstraction backed by Firebase Auth (Google Sign-In + Email/Password verification).
  */
 interface AuthRepository {
     suspend fun sendEmailVerificationCode(email: String): Result<String>
     suspend fun verifyEmailCode(email: String, code: String): Result<String>
+    suspend fun signInWithEmailPassword(email: String, password: String): Result<Pair<String, Boolean>> =
+        Result.failure(UnsupportedOperationException("Email/password sign-in requires Firebase Auth."))
+    suspend fun createAccountWithEmailPassword(email: String, password: String): Result<String> =
+        Result.failure(UnsupportedOperationException("Account creation requires Firebase Auth."))
+    suspend fun signInWithGoogleIdToken(idToken: String): Result<Pair<String, String>> =
+        Result.failure(UnsupportedOperationException("Google Sign-In requires Firebase Auth."))
+    suspend fun sendVerificationEmail(): Result<Unit> = Result.success(Unit)
+    suspend fun refreshEmailVerified(): Boolean = true
+    fun currentUid(): String? = null
 }
 
 /**
- * Multi-device voice room abstraction ready for WebRTC / LiveKit / Agora.
+ * Multi-device voice room abstraction backed by LiveKit Android SDK.
  */
 interface VoiceChatRepository {
+    val activeSpeakerIds: Flow<Set<String>>
+        get() = MutableStateFlow(emptySet())
+    val voiceStatusMessage: Flow<String?>
+        get() = MutableStateFlow(null)
+
     suspend fun joinVoiceChannel(roomId: String, userId: String)
     suspend fun setMuted(roomId: String, userId: String, muted: Boolean)
     suspend fun leaveVoiceChannel(roomId: String, userId: String)
@@ -35,6 +50,16 @@ interface StarPartyRepository {
     suspend fun ensureSeeded()
     suspend fun signInWithEmail(email: String)
     suspend fun signInWithGoogle(email: String, displayName: String)
+    suspend fun syncSignedInUser(
+        email: String,
+        displayName: String,
+        authProvider: String,
+        isEmailVerified: Boolean,
+    ) {
+        if (authProvider == "GOOGLE") signInWithGoogle(email, displayName)
+        else signInWithEmail(email)
+    }
+
     suspend fun completeOnboarding(nickname: String, handle: String): Result<Unit>
     suspend fun updateNickname(nickname: String): Result<Unit>
     suspend fun updateHandle(newHandle: String): Result<Unit>

@@ -100,6 +100,7 @@ fun WatchRoomScreen(
     val allRooms by viewModel.rooms.collectAsState()
     val room = allRooms.find { it.id == roomId }
     val currentUser by viewModel.currentUser.collectAsState()
+    val voiceStatusMessage by viewModel.voiceStatusMessage.collectAsState()
     val messages by viewModel.observeRoomMessages(roomId).collectAsState(initial = emptyList())
     val voiceParticipants by viewModel.observeRoomVoiceParticipants(roomId).collectAsState(initial = emptyList())
 
@@ -312,7 +313,7 @@ fun WatchRoomScreen(
                 items(messages, key = { it.id }) { msg ->
                     ChatBubble(
                         message = msg,
-                        isMine = msg.senderId == currentUser?.id || msg.senderId == "me",
+                        isMine = currentUser?.id != null && msg.senderId == currentUser?.id,
                     )
                 }
             }
@@ -331,7 +332,7 @@ fun WatchRoomScreen(
                     .imePadding(),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    if (isMicOn) {
+                    if (isMicOn || !voiceStatusMessage.isNullOrBlank()) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -343,13 +344,17 @@ fun WatchRoomScreen(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(MicGreen),
+                                    .background(if (isMicOn) MicGreen else ElectricCyan),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Mic LIVE — speaking while watching Hotstar (multi-device audio needs WebRTC/LiveKit backend)",
+                                text = when {
+                                    isMicOn && !voiceStatusMessage.isNullOrBlank() -> "Mic LIVE • $voiceStatusMessage"
+                                    isMicOn -> "Mic LIVE — speaking while watching Hotstar"
+                                    else -> voiceStatusMessage.orEmpty()
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MicGreen,
+                                color = if (isMicOn) MicGreen else SkySoft,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )

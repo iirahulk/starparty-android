@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "stellar-provider-k3zd3",
+    "production": "stellar-provider-k3zd3"
+  }
+}

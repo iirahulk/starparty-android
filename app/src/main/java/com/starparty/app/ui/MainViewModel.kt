@@ -25,9 +25,9 @@ import kotlinx.coroutines.launch
 
 data class AuthUiState(
     val emailInput: String = "",
-    val codeInput: String = "",
-    val codeSent: Boolean = false,
-    val demoCodeHint: String? = null,
+    val passwordInput: String = "",
+    val isSignUpMode: Boolean = false,
+    val verificationEmailSent: Boolean = false,
     val isLoading: Boolean = false,
     val error: String? = null,
 )
@@ -46,6 +46,9 @@ class MainViewModel(
 
     val pendingInvites: StateFlow<List<RoomInvite>> = repository.observePendingInvites()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val voiceStatusMessage: StateFlow<String?> = voiceRepository.voiceStatusMessage
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _authState = MutableStateFlow(AuthUiState())
     val authState: StateFlow<AuthUiState> = _authState.asStateFlow()
@@ -81,6 +84,8 @@ class MainViewModel(
         }
     }
 
+    private fun currentUid(): String = authRepository.currentUid() ?: currentUser.value?.id.orEmpty()
+
     fun observeRoomMessages(roomId: String): Flow<List<RoomMessage>> =
         repository.observeRoomMessages(roomId)
 
@@ -98,50 +103,85 @@ class MainViewModel(
         _authState.update { it.copy(emailInput = email, error = null) }
     }
 
-    fun onCodeChanged(code: String) {
-        _authState.update { it.copy(codeInput = code.filter { ch -> ch.isDigit() }.take(6), error = null) }
+    fun onPasswordChanged(password: String) {
+        _authState.update { it.copy(passwordInput = password, error = null) }
     }
 
-    fun sendEmailCode() {
-        val email = _authState.value.emailInput.trim()
+    fun toggleAuthMode() {
+        _authState.update { it.copy(isSignUpMode = !it.isSignUpMode, error = null) }
+    }
+
+    fun submitEmailPassword(onSuccess: () -> Unit) {
+        val st = _authState.value
+        val email = st.emailInput.trim()
+        val password = st.passwordInput
         viewModelScope.launch {
             _authState.update { it.copy(isLoading = true, error = null) }
-            authRepository.sendEmailVerificationCode(email)
-                .onSuccess { code ->
-                    _authState.update { it.copy(isLoading = false, codeSent = true, demoCodeHint = code) }
-                    _toast.tryEmit("Verification code sent to $email (Demo: $code)")
-                }
-                .onFailure { err ->
-                    _authState.update { it.copy(isLoading = false, error = err.message) }
-                }
+            if (st.isSignUpMode) {
+                authRepository.createAccountWithEmailPassword(email, password)
+                    .onSuccess { createdEmail ->
+                        repository.syncSignedInUser(
+                            email = createdEmail,
+                            displayName = createdEmail.substringBefore("@"),
+                            authProvider = "EMAIL",
+                            isEmailVerified = false,
+                        )
+                        _authState.update { it.copy(isLoading = false, verificationEmailSent = true) }
+                        _toast.tryEmit("Account created! Check your inbox to verify your email.")
+                        onSuccess()
+                    }
+                    .onFailure { err ->
+                        _authState.update { it.copy(isLoading = false, error = err.message) }
+                    }
+            } else {
+                authRepository.signInWithEmailPassword(email, password)
+                    .onSuccess { (signedEmail, verified) ->
+                        repository.syncSignedInUser(
+                            email = signedEmail,
+                            displayName = signedEmail.substringBefore("@"),
+                            authProvider = "EMAIL",
+                            isEmailVerified = verified,
+                        )
+                        _authState.update { it.copy(isLoading = false) }
+                        onSuccess()
+                    }
+                    .onFailure { err ->
+                        _authState.update { it.copy(isLoading = false, error = err.message) }
+                    }
+            }
         }
     }
 
-    fun verifyEmailAndSignIn(onSuccess: () -> Unit) {
-        val st = _authState.value
+    fun signInWithGoogleIdToken(idToken: String, onSuccess: () -> Unit) {
         viewModelScope.launch {
             _authState.update { it.copy(isLoading = true, error = null) }
-            authRepository.verifyEmailCode(st.emailInput, st.codeInput)
-                .onSuccess { verifiedEmail ->
-                    repository.signInWithEmail(verifiedEmail)
+            authRepository.signInWithGoogleIdToken(idToken)
+                .onSuccess { (email, displayName) ->
+                    repository.syncSignedInUser(
+                        email = email,
+                        displayName = displayName,
+                        authProvider = "GOOGLE",
+                        isEmailVerified = true,
+                    )
                     _authState.update { it.copy(isLoading = false) }
+                    _toast.tryEmit("Signed in with Google ($email)")
                     onSuccess()
                 }
                 .onFailure { err ->
-                    _authState.update { it.copy(isLoading = false, error = err.message) }
+                    _authState.update { it.copy(isLoading = false, error = err.message ?: "Google Sign-In failed.") }
                 }
         }
     }
 
-    fun resetEmailStep() {
-        _authState.update { it.copy(codeSent = false, codeInput = "", error = null) }
+    fun setAuthError(message: String) {
+        _authState.update { it.copy(isLoading = false, error = message) }
     }
 
-    fun signInWithGoogle(email: String, displayName: String, onSuccess: () -> Unit) {
+    fun resendVerificationEmail() {
         viewModelScope.launch {
-            repository.signInWithGoogle(email, displayName)
-            _toast.tryEmit("Signed in with Google ($email)")
-            onSuccess()
+            authRepository.sendVerificationEmail()
+                .onSuccess { _toast.tryEmit("Verification email sent!") }
+                .onFailure { err -> _toast.tryEmit(err.message ?: "Could not send email.") }
         }
     }
 
@@ -186,24 +226,30 @@ class MainViewModel(
         onCreated: (String) -> Unit,
     ) {
         viewModelScope.launch {
-            val room = repository.createRoom(name, showTitle, hotstarUrl, isPrivate)
-            val kind = if (isPrivate) "Private" else "Public"
-            _toast.tryEmit("$kind room '${room.name}' created!")
-            onCreated(room.id)
+            runCatching {
+                repository.createRoom(name, showTitle, hotstarUrl, isPrivate)
+            }.onSuccess { room ->
+                val kind = if (isPrivate) "Private" else "Public"
+                _toast.tryEmit("$kind room '${room.name}' created!")
+                voiceRepository.joinVoiceChannel(room.id, currentUid())
+                onCreated(room.id)
+            }.onFailure { err ->
+                _toast.tryEmit(err.message ?: "Failed to create room.")
+            }
         }
     }
 
     fun joinRoom(roomId: String) {
         viewModelScope.launch {
             repository.joinRoom(roomId)
-            voiceRepository.joinVoiceChannel(roomId, "me")
+            voiceRepository.joinVoiceChannel(roomId, currentUid())
         }
     }
 
     fun leaveRoom(roomId: String, onDone: () -> Unit = {}) {
         viewModelScope.launch {
             val wasOnlyMember = rooms.value.find { it.id == roomId }?.memberCount ?: 0 <= 1
-            voiceRepository.leaveVoiceChannel(roomId, "me")
+            voiceRepository.leaveVoiceChannel(roomId, currentUid())
             repository.leaveRoom(roomId)
             _toast.tryEmit(
                 if (wasOnlyMember) "Left room — closes in 4 min if nobody joins"
@@ -215,7 +261,7 @@ class MainViewModel(
 
     fun closeRoom(roomId: String, onClosed: () -> Unit) {
         viewModelScope.launch {
-            voiceRepository.leaveVoiceChannel(roomId, "me")
+            voiceRepository.leaveVoiceChannel(roomId, currentUid())
             repository.closeRoom(roomId)
                 .onSuccess {
                     _toast.tryEmit("Room closed by Host.")
@@ -242,7 +288,7 @@ class MainViewModel(
         viewModelScope.launch {
             val targetRoomId = repository.respondToInvite(invite.id, accept)
             if (accept && targetRoomId != null) {
-                repository.joinRoom(targetRoomId)
+                voiceRepository.joinVoiceChannel(targetRoomId, currentUid())
                 _toast.tryEmit("Joined ${invite.roomName}!")
                 onJoined(targetRoomId)
             } else if (accept) {
@@ -260,7 +306,7 @@ class MainViewModel(
     fun setMicState(roomId: String, isMicOn: Boolean) {
         viewModelScope.launch {
             repository.setMicState(roomId, isMicOn)
-            voiceRepository.setMuted(roomId, "me", !isMicOn)
+            voiceRepository.setMuted(roomId, currentUid(), !isMicOn)
         }
     }
 

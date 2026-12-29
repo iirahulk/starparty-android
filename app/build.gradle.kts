@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("com.google.devtools.ksp")
+    id("com.google.gms.google-services")
 }
 
 android {
@@ -12,9 +13,12 @@ android {
         applicationId = "com.starparty.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 5
+        versionName = "2.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"starparty-db\"")
+        buildConfigField("String", "LIVEKIT_TOKEN_ENDPOINT", "\"\"")
     }
 
     buildTypes {
@@ -68,8 +72,18 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
 
-    // Room local offline-first DB
+    // Firebase Auth + Cloud Firestore (named DB: starparty-db)
+    implementation(platform("com.google.firebase:firebase-bom:33.5.1"))
+    implementation("com.google.firebase:firebase-auth")
+    implementation("com.google.firebase:firebase-firestore")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+
+    // LiveKit real-time voice rooms (tokens minted server-side; zero secrets in APK)
+    implementation("io.livekit:livekit-android:2.10.0")
+
+    // Room local offline cache (kept for offline/legacy compatibility)
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")

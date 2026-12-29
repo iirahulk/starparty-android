@@ -1,0 +1,626 @@
+rules_version = '2';
+
+// Assumed Data Model (Firestore Enterprise DB: starparty-db, Project: stellar-provider-k3zd3):
+// All security-sensitive timestamps use native Firestore Timestamp validated == request.time (FieldValue.serverTimestamp()).
+// - users_public/{uid}: PII-free discovery profile (non-deletable so 15-day handle cooldown persists)
+//     uid (string, immutable), nickname (string 2..30), handle (string ^[a-z0-9_]{3,20}$),
+//     handleLastChangedAt (timestamp == request.time on create/change), accentHex (int 0..0xFFFFFFFF),
+//     isOnline (bool), updatedAt (timestamp == request.time)
+// - users_private/{uid}: Private owner-only PII profile (list disabled)
+//     uid (string, immutable), email (valid email <= 320, token-matched when verified),
+//     authProvider ('GOOGLE'|'EMAIL', immutable), isEmailVerified (bool, token-matched),
+//     createdAt (timestamp, immutable, == request.time on create)
+// - handles/{handle}: Global unique @handle reservation lock (list/update disabled)
+//     ownerUid (string, immutable == auth.uid), claimedAt (timestamp == request.time)
+// - rooms/{roomId}: Hotstar Watch Party room (delete disabled; soft close via isClosed = true)
+//     name (string 1..60), hotstarUrl (https official Hotstar/JioHotstar/JioCinema/Disney+ URL <= 2048),
+//     showTitle (string 1..80), isPrivate (bool), originalHostId (string, immutable),
+//     hostId (string <= 128, '' iff empty/closed), hostNickname (string <= 40), hostHandle (string <= 30),
+//     memberIds (unique list <= 50), activeMicIds (unique list <= 50),
+//     invitedUserIds (unique list <= 100), memberHistory (map uid -> timestamp <= 100; max 100 unique lifetime visitors),
+//     isPlaying (bool), playbackPositionSeconds (int 0..864000), playbackUpdatedAt (timestamp == request.time),
+//     emptySince (timestamp or null; == request.time on last leave), isClosed (bool),
+//     createdAt (timestamp, immutable), updatedAt (timestamp == request.time)
+// - rooms/{roomId}/messages/{messageId}: Immutable room chat messages
+//     roomId, senderId (== auth.uid), senderNickname/Handle/AccentHex (matched to users_public),
+//     isHost (bool == (room.hostId == auth.uid)), text (string 1..1000), createdAt (timestamp == request.time)
+// - invites/{inviteId}: Deterministic ID == roomId + '_' + inviteeUserId (prevents duplicate spam)
+//     roomId, roomName (matched), inviterUid/Nickname/Handle (matched), inviteeUserId (!= inviter),
+//     status ('PENDING'|'ACCEPTED'|'DECLINED'|'EXPIRED'), createdAt (timestamp == request.time)
+//
+// Access Matrix:
+// - users_public: get/list -> authenticated; create/update -> owner (15-day handle cooldown + atomic lock swap); delete -> deny
+// - users_private: get/create/update/delete -> owner only; list -> deny
+// - handles: get -> authenticated; create -> owner coupled to users_public.handle; delete -> owner when releasing handle; list/update -> deny
+// - rooms: get/list -> public OR originalHostId OR active member OR invited user;
+//          create -> creator as sole initial member/host;
+//          update -> (a) expired empty auto-close >= 4 min by authorized reader,
+//                    (b) active host closing room or editing metadata/URL/playback,
+//                    (c) authorized self-join before 4-min expiry with strict host-priority & server-time memberHistory,
+//                    (d) active member self-leave with mic cleanup, server-time emptySince, isPlaying=false when empty, & creator priority,
+//                    (e) active member toggling own mic only,
+//                    (f) active member syncing playback,
+//                    (g) active member adding 1 verified invitee coupled atomically to invites/{roomId}_{uid},
+//                    (h) host or invitee removing 1 invitee UID;
+//          delete -> deny
+// - rooms/{roomId}/messages: get/list -> room readers; create -> active member of open room with verified sender & isHost; update/delete -> deny
+// - invites: get/list -> inviter, invitee, active host, or originalHostId;
+//            create -> active member/host of open room + atomic invitedUserIds addition;
+//            update -> PENDING only (invitee ACCEPTED/DECLINED coupled to room; host or originalHostId on closed room EXPIRED);
+//            delete -> inviter or invitee when status != 'PENDING'
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidColorInt(val) {
+      return val is int && val >= 0 && val <= 4294967295;
+    }
+
+    function isValidHandle(handle) {
+      return handle is string && handle.matches("^[a-z0-9_]{3,20}$");
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() <= 320
+        && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isValidHotstarUrl(url) {
+      return url is string
+        && url.size() <= 2048
+        && url.matches("^https://([a-zA-Z0-9-]+[.])*(hotstar|jiohotstar|jiocinema|disneyplus)[.]com(/.*)?$");
+    }
+
+    function isUniqueList(lst, maxSize) {
+      return lst is list && lst.size() <= maxSize && lst.toSet().size() == lst.size();
+    }
+
+    function isValidUserPublic(data) {
+      return hasRequiredFields(['uid', 'nickname', 'handle', 'handleLastChangedAt', 'accentHex', 'isOnline', 'updatedAt'])
+        && hasOnlyAllowedFields(['uid', 'nickname', 'handle', 'handleLastChangedAt', 'accentHex', 'isOnline', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.nickname is string && data.nickname.size() >= 2 && data.nickname.size() <= 30
+        && isValidHandle(data.handle)
+        && data.handleLastChangedAt is timestamp
+        && isValidColorInt(data.accentHex)
+        && data.isOnline is bool
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserPrivate(data) {
+      return hasRequiredFields(['uid', 'email', 'authProvider', 'isEmailVerified', 'createdAt'])
+        && hasOnlyAllowedFields(['uid', 'email', 'authProvider', 'isEmailVerified', 'createdAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && isValidEmail(data.email)
+        && (
+          (data.authProvider == 'GOOGLE' && request.auth.token.firebase.sign_in_provider == 'google.com')
+          || (data.authProvider == 'EMAIL' && request.auth.token.firebase.sign_in_provider == 'password')
+        )
+        && data.isEmailVerified is bool
+        && data.isEmailVerified == (request.auth.token.get('email_verified', false) == true)
+        && request.auth.token.get('email', '') != ''
+        && data.email == request.auth.token.email
+        && data.createdAt is timestamp;
+    }
+
+    function isValidHandleDoc(data) {
+      return hasRequiredFields(['ownerUid', 'claimedAt'])
+        && hasOnlyAllowedFields(['ownerUid', 'claimedAt'])
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.claimedAt is timestamp
+        && data.claimedAt == request.time;
+    }
+
+    function isValidRoom(data) {
+      return hasRequiredFields([
+          'name', 'hotstarUrl', 'showTitle', 'isPrivate',
+          'originalHostId', 'hostId', 'hostNickname', 'hostHandle',
+          'memberIds', 'activeMicIds', 'invitedUserIds', 'memberHistory',
+          'isPlaying', 'playbackPositionSeconds', 'playbackUpdatedAt',
+          'emptySince', 'isClosed', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'name', 'hotstarUrl', 'showTitle', 'isPrivate',
+          'originalHostId', 'hostId', 'hostNickname', 'hostHandle',
+          'memberIds', 'activeMicIds', 'invitedUserIds', 'memberHistory',
+          'isPlaying', 'playbackPositionSeconds', 'playbackUpdatedAt',
+          'emptySince', 'isClosed', 'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && isValidHotstarUrl(data.hotstarUrl)
+        && data.showTitle is string && data.showTitle.size() >= 1 && data.showTitle.size() <= 80
+        && data.isPrivate is bool
+        && data.originalHostId is string && data.originalHostId.size() >= 1 && data.originalHostId.size() <= 128
+        && data.hostId is string && data.hostId.size() <= 128
+        && data.hostNickname is string && data.hostNickname.size() <= 40
+        && data.hostHandle is string && data.hostHandle.size() <= 30
+        && isUniqueList(data.memberIds, 50)
+        && isUniqueList(data.activeMicIds, 50)
+        && isUniqueList(data.invitedUserIds, 100)
+        && data.memberHistory is map && data.memberHistory.size() <= 100
+        && data.isPlaying is bool
+        && data.playbackPositionSeconds is int && data.playbackPositionSeconds >= 0 && data.playbackPositionSeconds <= 864000
+        && data.playbackUpdatedAt is timestamp
+        && (data.emptySince == null || data.emptySince is timestamp)
+        && data.isClosed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time
+        && (
+          (data.memberIds.size() == 0 && data.hostId == '' && data.activeMicIds.size() == 0)
+          || (data.memberIds.size() > 0 && data.isClosed == false && data.hostId in data.memberIds)
+        );
+    }
+
+    function isValidMessage(data) {
+      return hasRequiredFields(['roomId', 'senderId', 'senderNickname', 'senderHandle', 'senderAccentHex', 'isHost', 'text', 'createdAt'])
+        && hasOnlyAllowedFields(['roomId', 'senderId', 'senderNickname', 'senderHandle', 'senderAccentHex', 'isHost', 'text', 'createdAt'])
+        && data.roomId is string && data.roomId.size() >= 1 && data.roomId.size() <= 128
+        && data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128
+        && data.senderNickname is string && data.senderNickname.size() >= 1 && data.senderNickname.size() <= 40
+        && data.senderHandle is string && data.senderHandle.size() >= 1 && data.senderHandle.size() <= 30
+        && isValidColorInt(data.senderAccentHex)
+        && data.isHost is bool
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function isValidInvite(data) {
+      return hasRequiredFields(['roomId', 'roomName', 'inviterUid', 'inviterNickname', 'inviterHandle', 'inviteeUserId', 'status', 'createdAt'])
+        && hasOnlyAllowedFields(['roomId', 'roomName', 'inviterUid', 'inviterNickname', 'inviterHandle', 'inviteeUserId', 'status', 'createdAt'])
+        && data.roomId is string && data.roomId.size() >= 1 && data.roomId.size() <= 128
+        && data.roomName is string && data.roomName.size() >= 1 && data.roomName.size() <= 60
+        && data.inviterUid is string && data.inviterUid.size() >= 1 && data.inviterUid.size() <= 128
+        && data.inviterNickname is string && data.inviterNickname.size() >= 1 && data.inviterNickname.size() <= 40
+        && data.inviterHandle is string && data.inviterHandle.size() >= 1 && data.inviterHandle.size() <= 30
+        && data.inviteeUserId is string && data.inviteeUserId.size() >= 1 && data.inviteeUserId.size() <= 128
+        && data.status in ['PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED']
+        && data.createdAt is timestamp;
+    }
+
+    function hostIdentityMatchesProfile(hostId, nick, handle) {
+      let profilePath = /databases/$(database)/documents/users_public/$(hostId);
+      return exists(profilePath)
+        && get(profilePath).data.nickname == nick
+        && get(profilePath).data.handle == handle;
+    }
+
+    function senderMatchesProfile(uid, nick, handle, accentHex) {
+      let profilePath = /databases/$(database)/documents/users_public/$(uid);
+      return exists(profilePath)
+        && get(profilePath).data.nickname == nick
+        && get(profilePath).data.handle == handle
+        && get(profilePath).data.accentHex == accentHex;
+    }
+
+    function canReadRoomData(roomData) {
+      return roomData.isPrivate == false
+        || roomData.originalHostId == request.auth.uid
+        || request.auth.uid in roomData.memberIds
+        || request.auth.uid in roomData.invitedUserIds;
+    }
+
+    function handleUpdateAllowed() {
+      let sameHandle = request.resource.data.handle == resource.data.handle
+        && areImmutableFieldsUnchanged(['handleLastChangedAt']);
+      let newHandle = request.resource.data.handle != resource.data.handle
+        && request.time >= resource.data.handleLastChangedAt + duration.value(15, 'd')
+        && request.resource.data.handleLastChangedAt == request.time
+        && existsAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle))
+        && getAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle)).data.ownerUid == request.auth.uid
+        && !existsAfter(/databases/$(database)/documents/handles/$(resource.data.handle));
+      return sameHandle || newHandle;
+    }
+
+    function isValidHostEditOrClose() {
+      let isActiveHost = resource.data.isClosed == false && resource.data.hostId == request.auth.uid;
+      let closingRoom = request.resource.data.isClosed == true
+        && request.resource.data.isPlaying == false
+        && request.resource.data.emptySince == null
+        && request.resource.data.hostId == ''
+        && request.resource.data.hostNickname == 'Closed'
+        && request.resource.data.hostHandle == 'closed'
+        && request.resource.data.memberIds == []
+        && request.resource.data.activeMicIds == []
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'isClosed', 'isPlaying', 'emptySince', 'hostId', 'hostNickname',
+          'hostHandle', 'memberIds', 'activeMicIds', 'updatedAt'
+        ]);
+      let editingRoom = request.resource.data.isClosed == false
+        && areImmutableFieldsUnchanged(['memberIds', 'memberHistory', 'hostId', 'hostNickname', 'hostHandle', 'emptySince', 'isClosed', 'isPrivate', 'invitedUserIds', 'activeMicIds'])
+        && request.resource.data.playbackUpdatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'showTitle', 'hotstarUrl', 'isPlaying',
+          'playbackPositionSeconds', 'playbackUpdatedAt', 'updatedAt'
+        ]);
+      return isActiveHost && (closingRoom || editingRoom);
+    }
+
+    function isValidHostOnJoin(uid, prevM, prevH, prevHost, nextHost) {
+      let keepHost = nextHost == prevHost
+        && request.resource.data.hostNickname == resource.data.hostNickname
+        && request.resource.data.hostHandle == resource.data.hostHandle
+        && prevM.size() > 0;
+      let claimOrReclaim = nextHost == uid
+        && hostIdentityMatchesProfile(uid, request.resource.data.hostNickname, request.resource.data.hostHandle)
+        && (
+          prevM.size() == 0
+          || uid == resource.data.originalHostId
+          || (
+            (uid in prevH)
+            && (prevHost in prevH)
+            && prevHost != resource.data.originalHostId
+            && prevH[uid] < prevH[prevHost]
+          )
+        );
+      return keepHost || claimOrReclaim;
+    }
+
+    function isValidSelfJoin() {
+      let uid = request.auth.uid;
+      let prevM = resource.data.memberIds;
+      let nextM = request.resource.data.memberIds;
+      let prevH = resource.data.memberHistory;
+      let nextH = request.resource.data.memberHistory;
+      return resource.data.isClosed == false
+        && (resource.data.emptySince == null || request.time < resource.data.emptySince + duration.value(240, 's'))
+        && canReadRoomData(resource.data)
+        && !(uid in prevM)
+        && (uid in nextM)
+        && nextM.size() == prevM.size() + 1
+        && nextM.toSet() == prevM.toSet().union([uid].toSet())
+        && (
+          ((uid in prevH) && nextH == prevH)
+          || (!(uid in prevH) && nextH.diff(prevH).affectedKeys().hasOnly([uid]) && nextH.size() == prevH.size() + 1 && nextH[uid] == request.time)
+        )
+        && request.resource.data.emptySince == null
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'memberIds', 'memberHistory', 'hostId', 'hostNickname', 'hostHandle', 'emptySince', 'updatedAt'
+        ])
+        && isValidHostOnJoin(uid, prevM, prevH, resource.data.hostId, request.resource.data.hostId);
+    }
+
+    function isValidSelfLeave() {
+      let uid = request.auth.uid;
+      let prevM = resource.data.memberIds;
+      let nextM = request.resource.data.memberIds;
+      let prevMic = resource.data.activeMicIds;
+      let nextMic = request.resource.data.activeMicIds;
+
+      let removedSelf = (uid in prevM)
+        && !(uid in nextM)
+        && nextM.size() == prevM.size() - 1
+        && nextM.toSet() == prevM.toSet().difference([uid].toSet());
+
+      let validMic = (!(uid in prevMic) && nextMic == prevMic)
+        || (
+          (uid in prevMic)
+          && !(uid in nextMic)
+          && nextMic.size() == prevMic.size() - 1
+          && nextMic.toSet() == prevMic.toSet().difference([uid].toSet())
+        );
+
+      let leavingToEmpty = nextM.size() == 0
+        && request.resource.data.emptySince == request.time
+        && request.resource.data.isPlaying == false
+        && request.resource.data.hostId == ''
+        && request.resource.data.hostNickname == 'Waiting for Host'
+        && request.resource.data.hostHandle == 'open';
+
+      let leavingWithRemaining = nextM.size() > 0
+        && request.resource.data.emptySince == null
+        && request.resource.data.isPlaying == resource.data.isPlaying
+        && (
+          (uid != resource.data.hostId
+            && request.resource.data.hostId == resource.data.hostId
+            && request.resource.data.hostNickname == resource.data.hostNickname
+            && request.resource.data.hostHandle == resource.data.hostHandle)
+          || (uid == resource.data.hostId
+            && (request.resource.data.hostId in nextM)
+            && (!(resource.data.originalHostId in nextM) || request.resource.data.hostId == resource.data.originalHostId)
+            && hostIdentityMatchesProfile(
+              request.resource.data.hostId,
+              request.resource.data.hostNickname,
+              request.resource.data.hostHandle
+            ))
+        );
+
+      return resource.data.isClosed == false
+        && removedSelf
+        && validMic
+        && areImmutableFieldsUnchanged(['memberHistory'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'memberIds', 'activeMicIds', 'hostId', 'hostNickname', 'hostHandle', 'emptySince', 'isPlaying', 'updatedAt'
+        ])
+        && (leavingToEmpty || leavingWithRemaining);
+    }
+
+    function isValidOwnMicToggle() {
+      let uid = request.auth.uid;
+      let prevMic = resource.data.activeMicIds;
+      let nextMic = request.resource.data.activeMicIds;
+      let micOn = !(uid in prevMic)
+        && (uid in nextMic)
+        && nextMic.size() == prevMic.size() + 1
+        && nextMic.toSet() == prevMic.toSet().union([uid].toSet());
+      let micOff = (uid in prevMic)
+        && !(uid in nextMic)
+        && nextMic.size() == prevMic.size() - 1
+        && nextMic.toSet() == prevMic.toSet().difference([uid].toSet());
+      return resource.data.isClosed == false
+        && (uid in resource.data.memberIds)
+        && (micOn || micOff)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeMicIds', 'updatedAt']);
+    }
+
+    function isValidMemberPlaybackSync() {
+      return resource.data.isClosed == false
+        && (request.auth.uid in resource.data.memberIds)
+        && request.resource.data.playbackUpdatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'isPlaying', 'playbackPositionSeconds', 'playbackUpdatedAt', 'updatedAt'
+        ]);
+    }
+
+    function isValidNewInviteForUid(roomId, addedUid, prevI, nextI) {
+      let invitePath = /databases/$(database)/documents/invites/$(roomId + '_' + addedUid);
+      return addedUid.size() >= 1 && addedUid.size() <= 128
+        && !(addedUid in prevI)
+        && nextI.toSet() == prevI.toSet().union([addedUid].toSet())
+        && exists(/databases/$(database)/documents/users_public/$(addedUid))
+        && !exists(invitePath)
+        && existsAfter(invitePath)
+        && getAfter(invitePath).data.status == 'PENDING'
+        && getAfter(invitePath).data.inviterUid == request.auth.uid;
+    }
+
+    function isValidSingleInviteAddition(roomId) {
+      let prevI = resource.data.invitedUserIds;
+      let nextI = request.resource.data.invitedUserIds;
+      return resource.data.isClosed == false
+        && (request.auth.uid in resource.data.memberIds)
+        && nextI.size() == prevI.size() + 1
+        && nextI.size() > 0
+        && nextI[nextI.size() - 1] is string
+        && isValidNewInviteForUid(roomId, nextI[nextI.size() - 1], prevI, nextI)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['invitedUserIds', 'updatedAt']);
+    }
+
+    function isValidSelfDeclineInvite(roomId) {
+      let invitePath = /databases/$(database)/documents/invites/$(roomId + '_' + request.auth.uid);
+      return (request.auth.uid in resource.data.invitedUserIds)
+        && !(request.auth.uid in request.resource.data.invitedUserIds)
+        && (!exists(invitePath)
+          || !existsAfter(invitePath)
+          || getAfter(invitePath).data.status == 'DECLINED');
+    }
+
+    function isValidSingleInviteRemoval(roomId) {
+      let prevI = resource.data.invitedUserIds;
+      let nextI = request.resource.data.invitedUserIds;
+      let isHostRemoving = resource.data.hostId == request.auth.uid
+        || (resource.data.isClosed == true && resource.data.originalHostId == request.auth.uid);
+      return prevI.size() > 0
+        && nextI.size() == prevI.size() - 1
+        && prevI.toSet().hasAll(nextI.toSet())
+        && prevI.toSet().difference(nextI.toSet()).size() == 1
+        && (isValidSelfDeclineInvite(roomId) || isHostRemoving)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['invitedUserIds', 'updatedAt']);
+    }
+
+    function isValidAutoCloseExpired() {
+      return canReadRoomData(resource.data)
+        && resource.data.isClosed == false
+        && resource.data.memberIds.size() == 0
+        && resource.data.emptySince != null
+        && request.time >= resource.data.emptySince + duration.value(240, 's')
+        && request.resource.data.isClosed == true
+        && request.resource.data.isPlaying == false
+        && request.resource.data.emptySince == null
+        && request.resource.data.activeMicIds == []
+        && request.resource.data.hostId == ''
+        && request.resource.data.hostNickname == 'Closed'
+        && request.resource.data.hostHandle == 'closed'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'isClosed', 'isPlaying', 'emptySince', 'activeMicIds', 'hostId', 'hostNickname', 'hostHandle', 'updatedAt'
+        ]);
+    }
+
+    // 1. PII-free public user directory (non-deletable to preserve 15-day handle cooldown)
+    match /users_public/{uid} {
+      allow get, list: if isAuthenticated();
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && isValidUserPublic(request.resource.data)
+        && request.resource.data.handleLastChangedAt == request.time
+        && existsAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle))
+        && getAfter(/databases/$(database)/documents/handles/$(request.resource.data.handle)).data.ownerUid == request.auth.uid;
+      allow update: if isOwner(uid)
+        && areImmutableFieldsUnchanged(['uid'])
+        && isValidUserPublic(request.resource.data)
+        && handleUpdateAllowed();
+      allow delete: if false;
+    }
+
+    // 2. Private user PII (email, authProvider) — strictly owner only, list disabled
+    match /users_private/{uid} {
+      allow get, delete: if isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && isValidUserPrivate(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+      allow update: if isOwner(uid)
+        && areImmutableFieldsUnchanged(['uid', 'createdAt', 'authProvider'])
+        && isValidUserPrivate(request.resource.data);
+    }
+
+    // 3. Global unique @handle lock coupled atomically to users_public/{uid}
+    match /handles/{handle} {
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && isValidHandle(handle)
+        && request.resource.data.ownerUid == request.auth.uid
+        && isValidHandleDoc(request.resource.data)
+        && existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.handle == handle;
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.ownerUid == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.handle != handle;
+    }
+
+    // 4. Watch party rooms
+    match /rooms/{roomId} {
+      allow get, list: if isAuthenticated() && canReadRoomData(resource.data);
+      allow create: if isAuthenticated()
+        && roomId.size() >= 1 && roomId.size() <= 128
+        && request.resource.data.originalHostId == request.auth.uid
+        && request.resource.data.hostId == request.auth.uid
+        && hostIdentityMatchesProfile(
+          request.auth.uid,
+          request.resource.data.hostNickname,
+          request.resource.data.hostHandle
+        )
+        && request.resource.data.memberIds == [request.auth.uid]
+        && request.resource.data.activeMicIds == []
+        && request.resource.data.invitedUserIds == []
+        && request.resource.data.memberHistory.keys().toSet() == [request.auth.uid].toSet()
+        && request.resource.data.memberHistory[request.auth.uid] == request.time
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.playbackUpdatedAt == request.time
+        && request.resource.data.isClosed == false
+        && request.resource.data.emptySince == null
+        && isValidRoom(request.resource.data);
+      allow update: if isAuthenticated()
+        && areImmutableFieldsUnchanged(['originalHostId', 'createdAt'])
+        && isValidRoom(request.resource.data)
+        && (
+          isValidAutoCloseExpired()
+          || isValidHostEditOrClose()
+          || isValidSelfJoin()
+          || isValidSelfLeave()
+          || isValidOwnMicToggle()
+          || isValidMemberPlaybackSync()
+          || isValidSingleInviteAddition(roomId)
+          || isValidSingleInviteRemoval(roomId)
+        );
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isAuthenticated()
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && canReadRoomData(get(/databases/$(database)/documents/rooms/$(roomId)).data);
+        allow create: if isAuthenticated()
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.isClosed == false
+          && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberIds)
+          && request.resource.data.roomId == roomId
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.isHost == (get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
+          && senderMatchesProfile(
+            request.auth.uid,
+            request.resource.data.senderNickname,
+            request.resource.data.senderHandle,
+            request.resource.data.senderAccentHex
+          )
+          && isValidMessage(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    // 5. Room invites by @handle (deterministic ID: roomId + '_' + inviteeUserId)
+    match /invites/{inviteId} {
+      allow get, list: if isAuthenticated()
+        && (
+          resource.data.inviteeUserId == request.auth.uid
+          || resource.data.inviterUid == request.auth.uid
+          || (
+            exists(/databases/$(database)/documents/rooms/$(resource.data.roomId))
+            && (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.hostId == request.auth.uid
+              || get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.originalHostId == request.auth.uid)
+          )
+        );
+      allow create: if isAuthenticated()
+        && inviteId == request.resource.data.roomId + '_' + request.resource.data.inviteeUserId
+        && request.resource.data.inviterUid == request.auth.uid
+        && request.resource.data.inviteeUserId != request.auth.uid
+        && request.resource.data.status == 'PENDING'
+        && request.resource.data.createdAt == request.time
+        && isValidInvite(request.resource.data)
+        && exists(/databases/$(database)/documents/users_public/$(request.resource.data.inviteeUserId))
+        && exists(/databases/$(database)/documents/rooms/$(request.resource.data.roomId))
+        && get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.isClosed == false
+        && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.memberIds)
+        && !(request.resource.data.inviteeUserId in get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.invitedUserIds)
+        && request.resource.data.roomName == get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.name
+        && exists(/databases/$(database)/documents/users_public/$(request.auth.uid))
+        && request.resource.data.inviterNickname == get(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.nickname
+        && request.resource.data.inviterHandle == get(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.handle
+        && (request.resource.data.inviteeUserId in getAfter(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.invitedUserIds);
+      allow update: if isAuthenticated()
+        && resource.data.status == 'PENDING'
+        && isValidInvite(request.resource.data)
+        && areImmutableFieldsUnchanged(['roomId', 'roomName', 'inviterUid', 'inviterNickname', 'inviterHandle', 'inviteeUserId', 'createdAt'])
+        && (
+          (resource.data.inviteeUserId == request.auth.uid
+            && request.resource.data.status == 'ACCEPTED'
+            && (request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.memberIds))
+          || (resource.data.inviteeUserId == request.auth.uid
+            && request.resource.data.status == 'DECLINED'
+            && !(request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.invitedUserIds))
+          || (
+            exists(/databases/$(database)/documents/rooms/$(resource.data.roomId))
+            && (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.hostId == request.auth.uid
+              || (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.isClosed == true
+                && get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.originalHostId == request.auth.uid))
+            && request.resource.data.status == 'EXPIRED'
+            && (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.isClosed == true
+              || !(resource.data.inviteeUserId in getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.invitedUserIds))
+          )
+        );
+      allow delete: if isAuthenticated()
+        && resource.data.status in ['ACCEPTED', 'DECLINED', 'EXPIRED']
+        && (
+          resource.data.inviterUid == request.auth.uid
+          || resource.data.inviteeUserId == request.auth.uid
+          || (
+            exists(/databases/$(database)/documents/rooms/$(resource.data.roomId))
+            && (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.hostId == request.auth.uid
+              || (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.isClosed == true
+                && get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.originalHostId == request.auth.uid))
+          )
+        );
+    }
+
+    // Deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
