@@ -537,12 +537,12 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/rooms/$(roomId))
           && canReadRoomData(get(/databases/$(database)/documents/rooms/$(roomId)).data);
         allow create: if isAuthenticated()
-          && exists(/databases/$(database)/documents/rooms/$(roomId))
-          && get(/databases/$(database)/documents/rooms/$(roomId)).data.isClosed == false
-          && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomId)).data.memberIds)
+          && existsAfter(/databases/$(database)/documents/rooms/$(roomId))
+          && getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.isClosed == false
+          && (request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.memberIds)
           && request.resource.data.roomId == roomId
           && request.resource.data.senderId == request.auth.uid
-          && request.resource.data.isHost == (get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
+          && request.resource.data.isHost == (getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
           && senderMatchesProfile(
             request.auth.uid,
             request.resource.data.senderNickname,
@@ -601,6 +601,7 @@ service cloud.firestore {
                 && get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.originalHostId == request.auth.uid))
             && request.resource.data.status == 'EXPIRED'
             && (get(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.isClosed == true
+              || getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.isClosed == true
               || !(resource.data.inviteeUserId in getAfter(/databases/$(database)/documents/rooms/$(resource.data.roomId)).data.invitedUserIds))
           )
         );
