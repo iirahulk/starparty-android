@@ -180,8 +180,8 @@ class LiveKitVoiceChatRepository(
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
+                    connectTimeout = 25_000
+                    readTimeout = 35_000
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("Authorization", "Bearer $idToken")
                 }

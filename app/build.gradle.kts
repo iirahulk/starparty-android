@@ -13,12 +13,12 @@ android {
         applicationId = "com.starparty.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.1"
+        versionCode = 6
+        versionName = "2.0.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"starparty-db\"")
-        buildConfigField("String", "LIVEKIT_TOKEN_ENDPOINT", "\"\"")
+        buildConfigField("String", "LIVEKIT_TOKEN_ENDPOINT", "\"https://starparty-voice.onrender.com\"")
     }
 
     buildTypes {
