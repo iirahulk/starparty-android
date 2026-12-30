@@ -53,7 +53,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,7 +83,6 @@ import com.starparty.app.core.ui.SkySoft
 import com.starparty.app.core.ui.UserIdentityLabel
 import com.starparty.app.domain.model.RoomMessage
 import com.starparty.app.domain.model.VoiceParticipant
-import com.starparty.app.service.LiveMicLevelMonitor
 import com.starparty.app.ui.MainViewModel
 
 @Composable
@@ -101,6 +99,7 @@ fun WatchRoomScreen(
     val room = allRooms.find { it.id == roomId }
     val currentUser by viewModel.currentUser.collectAsState()
     val voiceStatusMessage by viewModel.voiceStatusMessage.collectAsState()
+    val activeSpeakerIds by viewModel.activeSpeakerIds.collectAsState()
     val messages by viewModel.observeRoomMessages(roomId).collectAsState(initial = emptyList())
     val voiceParticipants by viewModel.observeRoomVoiceParticipants(roomId).collectAsState(initial = emptyList())
 
@@ -110,8 +109,7 @@ fun WatchRoomScreen(
     var showCloseRoomDialog by remember { mutableStateOf(false) }
     var isPlayerFullscreen by remember { mutableStateOf(false) }
     var isMicOn by remember { mutableStateOf(false) }
-    var micLevel by remember { mutableFloatStateOf(0f) }
-    val micMonitor = remember { LiveMicLevelMonitor() }
+    val isLocalSpeaking = isMicOn && (currentUser?.id != null && currentUser?.id in activeSpeakerIds)
 
     val listState = rememberLazyListState()
 
@@ -124,19 +122,8 @@ fun WatchRoomScreen(
         }
     }
 
-    // Monitor real local microphone peak amplitude while unmuted
-    LaunchedEffect(isMicOn) {
-        if (isMicOn) {
-            micMonitor.monitor { lvl -> micLevel = lvl }
-        } else {
-            micMonitor.stop()
-            micLevel = 0f
-        }
-    }
-
     DisposableEffect(roomId) {
         onDispose {
-            micMonitor.stop()
             viewModel.setMicState(roomId, false)
         }
     }
@@ -298,7 +285,12 @@ fun WatchRoomScreen(
         if (!hideChrome) {
             // Compact Live Voice Strip
             if (voiceParticipants.isNotEmpty()) {
-                VoiceParticipantsStrip(participants = voiceParticipants, isLocalMicOn = isMicOn, localLevel = micLevel)
+                VoiceParticipantsStrip(
+                    participants = voiceParticipants,
+                    hostUserId = room.hostId,
+                    isLocalMicOn = isMicOn,
+                    isLocalSpeaking = isLocalSpeaking,
+                )
             }
 
             // Text Chat Stream (every bubble shows nickname with @handle directly underneath!)
@@ -314,13 +306,18 @@ fun WatchRoomScreen(
                     ChatBubble(
                         message = msg,
                         isMine = currentUser?.id != null && msg.senderId == currentUser?.id,
+                        isCurrentHost = room.hostId.isNotBlank() && msg.senderId == room.hostId,
                     )
                 }
             }
 
             // Bottom Composer Bar with MIC ICON ON THE LEFT of the chat input line!
             val micScale by animateFloatAsState(
-                targetValue = if (isMicOn) 1f + (micLevel * 0.22f) else 1f,
+                targetValue = when {
+                    isLocalSpeaking -> 1.18f
+                    isMicOn -> 1.06f
+                    else -> 1f
+                },
                 label = "micPulse",
             )
             Surface(
@@ -495,14 +492,15 @@ fun WatchRoomScreen(
 @Composable
 private fun VoiceParticipantsStrip(
     participants: List<VoiceParticipant>,
+    hostUserId: String,
     isLocalMicOn: Boolean,
-    localLevel: Float,
+    isLocalSpeaking: Boolean,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xFF09162D))
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -514,18 +512,22 @@ private fun VoiceParticipantsStrip(
         Spacer(Modifier.width(6.dp))
         LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             items(participants, key = { it.user.id }) { p ->
-                val speaking = if (p.user.isCurrentUser) isLocalMicOn && localLevel > 0.08f else p.isSpeaking
+                val speaking = if (p.user.isCurrentUser) isLocalSpeaking else p.isSpeaking
                 val micActive = if (p.user.isCurrentUser) isLocalMicOn else p.isMicOn
+                val isHost = hostUserId.isNotBlank() && p.user.id == hostUserId
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(if (speaking) MicGreen.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f))
                         .border(
                             1.dp,
-                            if (speaking) MicGreen else if (micActive) ElectricCyan.copy(alpha = 0.4f) else Color.Transparent,
+                            if (speaking) MicGreen
+                            else if (isHost) GoldBadge.copy(alpha = 0.55f)
+                            else if (micActive) ElectricCyan.copy(alpha = 0.4f)
+                            else Color.Transparent,
                             RoundedCornerShape(50),
                         )
-                        .padding(start = 4.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+                        .padding(start = 4.dp, end = 10.dp, top = 5.dp, bottom = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     GlossyAvatar(
@@ -533,12 +535,13 @@ private fun VoiceParticipantsStrip(
                         accentHex = p.user.accentHex,
                         size = 24.dp,
                         isSpeaking = speaking,
+                        isHost = isHost,
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
                         text = "@${p.user.handle}",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (speaking) MicGreen else SkySoft,
+                        color = if (speaking) MicGreen else if (isHost) GoldBadge else SkySoft,
                     )
                 }
             }
@@ -550,6 +553,7 @@ private fun VoiceParticipantsStrip(
 private fun ChatBubble(
     message: RoomMessage,
     isMine: Boolean,
+    isCurrentHost: Boolean,
 ) {
     val ext = LocalStarPartyColors.current
     Row(
@@ -562,6 +566,7 @@ private fun ChatBubble(
                 nickname = message.senderNickname,
                 accentHex = message.senderAccentHex,
                 size = 32.dp,
+                isHost = isCurrentHost,
             )
             Spacer(Modifier.width(8.dp))
         }

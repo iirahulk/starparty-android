@@ -13,8 +13,8 @@ android {
         applicationId = "com.starparty.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.0.2"
+        versionCode = 7
+        versionName = "2.0.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "FIRESTORE_DATABASE_ID", "\"starparty-db\"")

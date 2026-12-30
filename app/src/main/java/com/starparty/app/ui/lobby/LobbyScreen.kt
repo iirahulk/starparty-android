@@ -543,7 +543,12 @@ private fun RoomLobbyCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.weight(1f),
             ) {
-                GlossyAvatar(nickname = room.hostNickname, size = 36.dp, isOnline = true)
+                GlossyAvatar(
+                    nickname = room.hostNickname,
+                    size = 36.dp,
+                    isOnline = true,
+                    isHost = room.hostId.isNotBlank(),
+                )
                 Spacer(Modifier.width(8.dp))
                 // Always show @handle directly below nickname
                 UserIdentityLabel(

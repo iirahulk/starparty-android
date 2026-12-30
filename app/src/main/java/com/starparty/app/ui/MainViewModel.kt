@@ -50,6 +50,9 @@ class MainViewModel(
     val voiceStatusMessage: StateFlow<String?> = voiceRepository.voiceStatusMessage
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    val activeSpeakerIds: StateFlow<Set<String>> = voiceRepository.activeSpeakerIds
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+
     private val _authState = MutableStateFlow(AuthUiState())
     val authState: StateFlow<AuthUiState> = _authState.asStateFlow()
 

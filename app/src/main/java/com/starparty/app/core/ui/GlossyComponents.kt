@@ -1,6 +1,7 @@
 package com.starparty.app.core.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -31,6 +33,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -162,6 +167,7 @@ fun GlossyAvatar(
     size: Dp = 46.dp,
     isSpeaking: Boolean = false,
     isOnline: Boolean = false,
+    isHost: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val initials = nickname.trim()
@@ -170,7 +176,20 @@ fun GlossyAvatar(
         .take(2)
         .joinToString("") { it.first().uppercase() }
         .ifEmpty { "SP" }
-    val ringColor = if (isSpeaking) MicGreen else ElectricCyan.copy(alpha = 0.7f)
+    val ringWidth = when {
+        isHost -> if (size <= 28.dp) 2.2.dp else 2.6.dp
+        isSpeaking -> 2.5.dp
+        else -> 1.5.dp
+    }
+    val ringBrush = when {
+        isHost -> Brush.linearGradient(
+            listOf(Color(0xFFFFF3B0), GoldBadge, Color(0xFFD97706))
+        )
+        isSpeaking -> Brush.linearGradient(listOf(MicGreen, MicGreen))
+        else -> Brush.linearGradient(
+            listOf(ElectricCyan.copy(alpha = 0.7f), ElectricCyan.copy(alpha = 0.7f))
+        )
+    }
 
     Box(modifier = modifier.size(size)) {
         Box(
@@ -182,7 +201,7 @@ fun GlossyAvatar(
                         listOf(Color(accentHex), NavyDeep)
                     )
                 )
-                .border(if (isSpeaking) 2.5.dp else 1.5.dp, ringColor, CircleShape),
+                .border(ringWidth, ringBrush, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -190,6 +209,15 @@ fun GlossyAvatar(
                 color = Color.White,
                 fontWeight = FontWeight.ExtraBold,
                 fontSize = (size.value * 0.34f).sp,
+            )
+        }
+        if (isHost) {
+            val crownWidth = (size.value * 0.44f).coerceIn(11f, 22f).dp
+            HostCrownBadge(
+                width = crownWidth,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .offset(y = -(crownWidth * 0.46f)),
             )
         }
         if (isOnline || isSpeaking) {
@@ -202,6 +230,39 @@ fun GlossyAvatar(
                     .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape),
             )
         }
+    }
+}
+
+@Composable
+private fun HostCrownBadge(
+    width: Dp,
+    modifier: Modifier = Modifier,
+) {
+    val height = width * 0.72f
+    Canvas(modifier = modifier.size(width = width, height = height)) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.12f, h * 0.88f)
+            lineTo(w * 0.04f, h * 0.28f)
+            lineTo(w * 0.30f, h * 0.56f)
+            lineTo(w * 0.50f, h * 0.08f)
+            lineTo(w * 0.70f, h * 0.56f)
+            lineTo(w * 0.96f, h * 0.28f)
+            lineTo(w * 0.88f, h * 0.88f)
+            close()
+        }
+        drawPath(
+            path = path,
+            brush = Brush.verticalGradient(
+                colors = listOf(Color(0xFFFFF3B0), GoldBadge, Color(0xFFD97706)),
+            ),
+        )
+        drawPath(
+            path = path,
+            color = Color(0xFF0A1426).copy(alpha = 0.88f),
+            style = Stroke(width = (w * 0.08f).coerceAtLeast(1.2f), join = StrokeJoin.Round),
+        )
     }
 }
 
